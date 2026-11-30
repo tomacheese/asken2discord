@@ -3,6 +3,8 @@ FROM python:3.15-slim
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     STATE_FILE=/state/state.json \
+    COOKIE_FILE=/state/cookies.json \
+    VERIFICATION_CODE_FILE=/data/verification_code.txt \
     DATA_DIR=/data \
     ASKEN_TRACK_DAYS=2 \
     INTERVAL_SECONDS=1800

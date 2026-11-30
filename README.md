@@ -121,6 +121,18 @@ docker compose up --build -d
 docker compose logs -f
 ```
 
+### 本人認証 (メール認証コード)
+
+あすけんはログイン後に、登録メールアドレスへ届く認証コードによる本人認証を求めることがあります。本人認証が必要な間は、次の警告ログが取得サイクルごとに出て、食事記録の取得と Discord への投稿は止まります。
+
+```
+Waiting for asken.jp email verification code: write it to /data/verification_code.txt
+```
+
+警告ログを確認してから、メールで届いた認証コードだけを `data/verification_code.txt` (コンテナ内では `/data/verification_code.txt`) に書いてください。次のサイクルでコードが読み取られて本人認証が完了し、ファイルは削除されます。コードが拒否された場合もファイルは削除されるため、もう一度コードを書き直してください。
+
+認証待ちの間は、資格情報を再送信せず認証コードのメールも再送しません。認証後の Cookie は `state/cookies.json` (パーミッション 0600) に保存され、コンテナを再作成しても再認証せずにログインできます。認証コードやパスワードはログに出力されません。
+
 ### 動作確認 (1サイクルだけ実行して終了)
 
 `RUN_ONCE=1` を指定すると、1サイクルのみ実行して終了します。
@@ -135,7 +147,7 @@ docker run --rm \
   asken2discord
 ```
 
-`STATE_FILE` / `DATA_DIR` / `ASKEN_TRACK_DAYS` / `INTERVAL_SECONDS` は Dockerfile の `ENV` で既定値が設定済みのため、通常は指定不要です。上書きしたい場合のみ `-e VAR=value` を渡してください。
+`STATE_FILE` / `COOKIE_FILE` / `VERIFICATION_CODE_FILE` / `DATA_DIR` / `ASKEN_TRACK_DAYS` / `INTERVAL_SECONDS` は Dockerfile の `ENV` で既定値が設定済みのため、通常は指定不要です。上書きしたい場合のみ `-e VAR=value` を渡してください。
 
 コンテナは非 root ユーザー (uid 1000) で動作します。ホスト側ユーザーの uid が 1000 でない場合、バインドマウントした `state` / `data` への書き込みが権限エラーになることがあります。その場合は `--user "$(id -u):$(id -g)"` を付けて実行してください。
 
@@ -149,6 +161,8 @@ docker run --rm \
 | `ASKEN_TRACK_DAYS` | `2` | 追跡する日数 (今日を含めて遡る日数) |
 | `INTERVAL_SECONDS` | `1800` | 取得サイクルの間隔 (秒) |
 | `STATE_FILE` | `/state/state.json` | 投稿済みメッセージの状態を保存するファイル |
+| `COOKIE_FILE` | `/state/cookies.json` | セッション Cookie と本人認証の待機状態を保存するファイル |
+| `VERIFICATION_CODE_FILE` | `/data/verification_code.txt` | 本人認証のコードを書くファイル (読み取り後に削除される) |
 | `DATA_DIR` | `/data` | 取得したデータ (`record.json`)・写真のローカル保存先 |
 | `RUN_ONCE` | (未設定) | `1`/`true` を指定すると1サイクルのみ実行して終了 (動作確認用) |
 | `SENTRY_DSN` | (未設定) | Sentry/GlitchTip の DSN。設定すると `logger.exception()` で捕捉した未処理エラーが送信される (未設定時は送信自体が無効化される) |

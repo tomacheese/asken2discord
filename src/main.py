@@ -26,7 +26,13 @@ import requests
 import sentry_sdk
 from sentry_sdk.integrations.logging import LoggingIntegration
 
-from asken_client import MEAL_TYPES, AskenClient, LoginError, MealRecord
+from asken_client import (
+    MEAL_TYPES,
+    AskenClient,
+    LoginError,
+    MealRecord,
+    VerificationRequired,
+)
 from discord_client import DiscordError, DiscordWebhookClient, MessageNotFound
 from message_builder import build_meal_message, build_summary_embed
 from record_store import build_record, save_record
@@ -76,6 +82,8 @@ class Config:
     state_path: Path
     data_dir: Path
     run_once: bool
+    cookie_path: Path
+    verification_code_path: Path
 
     @classmethod
     def from_env(cls) -> Config:
@@ -95,6 +103,8 @@ class Config:
             data_dir=Path(os.environ["DATA_DIR"]),
             run_once=os.environ.get("RUN_ONCE", "").lower()
             in ("1", "true", "yes"),
+            cookie_path=Path(os.environ["COOKIE_FILE"]),
+            verification_code_path=Path(os.environ["VERIFICATION_CODE_FILE"]),
         )
 
 
@@ -322,7 +332,12 @@ def main() -> None:
     signal.signal(signal.SIGINT, _request_shutdown)
 
     with (
-        AskenClient(config.asken_username, config.asken_password) as client,
+        AskenClient(
+            config.asken_username,
+            config.asken_password,
+            cookie_path=config.cookie_path,
+            verification_code_path=config.verification_code_path,
+        ) as client,
         DiscordWebhookClient(config.discord_webhook) as discord,
     ):
         while not _shutdown.is_set():
@@ -334,6 +349,13 @@ def main() -> None:
                     state,
                     num_days=config.track_days,
                     data_dir=config.data_dir,
+                )
+            except VerificationRequired:
+                # 毎サイクルのスタックトレースと Sentry イベントを避けるため警告に留める。
+                logger.warning(
+                    "Waiting for asken.jp email verification code: "
+                    "write it to %s",
+                    config.verification_code_path,
                 )
             except LoginError:
                 logger.exception("Login to asken.jp failed")
