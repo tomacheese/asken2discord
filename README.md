@@ -129,9 +129,11 @@ docker compose logs -f
 Waiting for asken.jp email verification code: write it to /data/verification_code.txt
 ```
 
-警告ログを確認してから、メールで届いた認証コードだけを `data/verification_code.txt` (コンテナ内では `/data/verification_code.txt`) に書いてください。次のサイクルでコードが読み取られて本人認証が完了し、ファイルは削除されます。コードが拒否された場合もファイルは削除されるため、もう一度コードを書き直してください。
+警告ログを確認してから、メールで届いた認証コードだけを `data/verification_code.txt` (コンテナ内では `/data/verification_code.txt`) に書いてください。認証待ちの間は、次のサイクルまで待たずにコードファイルの出現を `VERIFICATION_POLL_INTERVAL_SECONDS` (既定 60 秒) おきに確認します。ファイルが置かれると、同じセッションですぐにコードが送信されて本人認証が完了し、ファイルは削除されます。コードが拒否された場合もファイルは削除されるため、もう一度コードを書き直してください。
 
-認証待ちの間は、資格情報を再送信せず認証コードのメールも再送しません。認証後の Cookie は `state/cookies.json` (パーミッション 0600) に保存され、コンテナを再作成しても再認証せずにログインできます。認証コードやパスワードはログに出力されません。
+コードが置かれないまま `VERIFICATION_POLL_TIMEOUT_SECONDS` (既定 10800 秒 = 3 時間) を超えると、待つのをやめて通常のサイクルに戻ります。通常のサイクルの間隔 (`INTERVAL_SECONDS`) を空けた後、再び認証待ちになります。`RUN_ONCE=1` のときは待たずに終了します。
+
+認証待ちの間は、あすけんへは何も送らず (コードファイルの有無を確認するだけ)、資格情報を再送信せず認証コードのメールも再送しません。認証後の Cookie は `state/cookies.json` (パーミッション 0600) に保存され、コンテナを再作成しても再認証せずにログインできます。認証コードやパスワードはログに出力されません。
 
 ### 動作確認 (1サイクルだけ実行して終了)
 
@@ -147,7 +149,7 @@ docker run --rm \
   asken2discord
 ```
 
-`STATE_FILE` / `COOKIE_FILE` / `VERIFICATION_CODE_FILE` / `DATA_DIR` / `ASKEN_TRACK_DAYS` / `INTERVAL_SECONDS` は Dockerfile の `ENV` で既定値が設定済みのため、通常は指定不要です。上書きしたい場合のみ `-e VAR=value` を渡してください。
+`STATE_FILE` / `COOKIE_FILE` / `VERIFICATION_CODE_FILE` / `VERIFICATION_POLL_INTERVAL_SECONDS` / `VERIFICATION_POLL_TIMEOUT_SECONDS` / `DATA_DIR` / `ASKEN_TRACK_DAYS` / `INTERVAL_SECONDS` は Dockerfile の `ENV` で既定値が設定済みのため、通常は指定不要です。上書きしたい場合のみ `-e VAR=value` を渡してください。
 
 コンテナは非 root ユーザー (uid 1000) で動作します。ホスト側ユーザーの uid が 1000 でない場合、バインドマウントした `state` / `data` への書き込みが権限エラーになることがあります。その場合は `--user "$(id -u):$(id -g)"` を付けて実行してください。
 
@@ -163,6 +165,8 @@ docker run --rm \
 | `STATE_FILE` | `/state/state.json` | 投稿済みメッセージの状態を保存するファイル |
 | `COOKIE_FILE` | `/state/cookies.json` | セッション Cookie と本人認証の待機状態を保存するファイル |
 | `VERIFICATION_CODE_FILE` | `/data/verification_code.txt` | 本人認証のコードを書くファイル (読み取り後に削除される) |
+| `VERIFICATION_POLL_INTERVAL_SECONDS` | `60` | 本人認証待ちの間、コードファイルの出現を確認する間隔 (秒、1 以上) |
+| `VERIFICATION_POLL_TIMEOUT_SECONDS` | `10800` | 本人認証待ちの上限 (秒、0 以上)。超えると通常のサイクルに戻る |
 | `DATA_DIR` | `/data` | 取得したデータ (`record.json`)・写真のローカル保存先 |
 | `RUN_ONCE` | (未設定) | `1`/`true` を指定すると1サイクルのみ実行して終了 (動作確認用) |
 | `SENTRY_DSN` | (未設定) | Sentry/GlitchTip の DSN。設定すると `logger.exception()` で捕捉した未処理エラーが送信される (未設定時は送信自体が無効化される) |

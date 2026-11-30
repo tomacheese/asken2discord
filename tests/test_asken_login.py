@@ -146,6 +146,48 @@ class LoginTest(_ClientTestCase):
         )
 
 
+class HasVerificationCodeTest(_ClientTestCase):
+    def test_コードファイルがなければFalse(self):
+        self.assertFalse(self.make_client().has_verification_code())
+
+    def test_空のコードファイルはFalse(self):
+        self.code_path.write_text(" \n", encoding="utf-8")
+
+        self.assertFalse(self.make_client().has_verification_code())
+
+    def test_コードがあればTrueでファイルは消さない(self):
+        self.code_path.write_text(CODE, encoding="utf-8")
+
+        self.assertTrue(self.make_client().has_verification_code())
+        self.assertTrue(self.code_path.exists())
+
+    def test_読めないコードファイルは警告してFalse(self):
+        self.code_path.write_bytes(b"\xff\xfe123456")
+        client = self.make_client()
+
+        with self.assertLogs("asken_client", level="WARNING") as logs:
+            result = client.has_verification_code()
+
+        self.assertFalse(result)
+        self.assertEqual(
+            [r.getMessage() for r in logs.records],
+            ["Failed to read verification code file"],
+        )
+
+    def test_権限がなくて読めないコードファイルは警告してFalse(self):
+        self.code_path.write_text(CODE, encoding="utf-8")
+        client = self.make_client()
+
+        with mock.patch.object(
+            Path, "read_text", side_effect=PermissionError("denied")
+        ), self.assertLogs("asken_client", level="WARNING"):
+            self.assertFalse(client.has_verification_code())
+
+    def test_パス未指定ならFalse(self):
+        with AskenClient("user", PASSWORD) as client:
+            self.assertFalse(client.has_verification_code())
+
+
 class VerificationTest(_ClientTestCase):
     def _login_with_verify_redirect(self, client, verify_response=None):
         """POST /login が本人認証ページへ遷移し、POST /login/verify が応じる状況。"""

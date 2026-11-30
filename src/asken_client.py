@@ -252,6 +252,18 @@ class AskenClient:
             return None
         return path.read_text(encoding="utf-8").strip() or None
 
+    def has_verification_code(self) -> bool:
+        """本人認証のコードが提供されているか。ファイルは読むだけで消さない。
+
+        読めないファイルは未提供として扱う。待機ループは `run_cycle` の例外処理の外で
+        呼ばれるため、ここで例外を送出すると常駐プロセスが落ちる。
+        """
+        try:
+            return self._read_verification_code() is not None
+        except (OSError, ValueError):
+            logger.warning("Failed to read verification code file")
+            return False
+
     def _discard_verification_code(self) -> None:
         """ワンタイムコードのファイルを削除する。拒否されたコードを送り直さないため。"""
         try:

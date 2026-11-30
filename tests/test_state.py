@@ -37,6 +37,8 @@ class StateTest(unittest.TestCase):
                 True,
                 path.parent / "cookies.json",
                 path.parent / "verification_code.txt",
+                60,
+                10800,
             )
             with (
                 mock.patch.object(
