@@ -7,12 +7,17 @@ from __future__ import annotations
 
 import html
 import json
+import logging
+import os
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import TracebackType
 from urllib.parse import urlparse
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -29,6 +34,8 @@ MEAL_LABEL = {
 
 EAT_DATAS_RE = re.compile(r"V2WspMeal\.eatDatas\s*=\s*(\{.*?\});", re.DOTALL)
 CSRF_RE = re.compile(r'name="_csrfToken"\s+value="([^"]+)"')
+VERIFICATION_CODE_FIELD = "LoginVerification[code]"
+VERIFICATION_PATH = "/login/verify"
 PHOTO_PATH_RE = re.compile(r"/meal_photo/my_photo/[^\"'\s]+")
 SUMMARY_COMMENT_RE = re.compile(
     r'<div id="fuki">\s*<h4>.*?</h4>(.*?)</div>', re.DOTALL
@@ -135,18 +142,49 @@ class LoginError(RuntimeError):
     """asken.jp への認証に失敗したときに送出する。"""
 
 
+class VerificationRequired(LoginError):
+    """ログイン後の本人認証 (メール認証コード) が必要で、コードが未提供のときに送出する。"""
+
+
+def _is_verification_page(response: requests.Response) -> bool:
+    """応答が本人認証ページか。URL かコード入力欄のどちらかで判定する。"""
+    return (
+        urlparse(response.url).path.rstrip("/") == VERIFICATION_PATH
+        or VERIFICATION_CODE_FIELD in response.text
+    )
+
+
+def _has_logout_link(response: requests.Response) -> bool:
+    return "ログアウト" in response.text or "logout" in response.text.lower()
+
+
 class AskenClient:
     """asken.jp 向けの、セッション付きクライアント。
 
     サイクルをまたいで使い回す前提。1 つのセッションで接続を維持し、
     認証を更新するため `login` を毎サイクル呼び直す。
+
+    `cookie_path` を渡すと、セッション Cookie と本人認証の待機状態をそのファイルへ
+    保存・復元する。`verification_code_path` は、運用者が本人認証のコードを置くファイル。
     """
 
-    def __init__(self, email: str, password: str):
+    def __init__(
+        self,
+        email: str,
+        password: str,
+        *,
+        cookie_path: Path | None = None,
+        verification_code_path: Path | None = None,
+    ):
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": UA})
         self.email = email
         self.password = password
+        self.cookie_path = cookie_path
+        self.verification_code_path = verification_code_path
+        # 認証待ちの間に資格情報の POST を繰り返すと、認証メールが毎サイクル送られる。
+        self._awaiting_verification = False
+        self._load_cookies()
 
     def __enter__(self) -> AskenClient:
         return self
@@ -163,8 +201,111 @@ class AskenClient:
         """内部の HTTP セッションを閉じる。"""
         self.session.close()
 
+    def _load_cookies(self) -> None:
+        """`cookie_path` から Cookie と認証待ちの状態を復元する。読めなければ無視する。"""
+        if self.cookie_path is None or not self.cookie_path.exists():
+            return
+        try:
+            saved = json.loads(self.cookie_path.read_text(encoding="utf-8"))
+            awaiting = bool(saved["awaiting_verification"])
+            for c in saved["cookies"]:
+                self.session.cookies.set(
+                    c["name"], c["value"], domain=c["domain"], path=c["path"]
+                )
+        except (OSError, ValueError, KeyError, TypeError):
+            logger.warning("Ignoring unreadable cookie file")
+            self.session.cookies.clear()
+            return
+        self._awaiting_verification = awaiting
+
+    def _save_cookies(self) -> None:
+        """Cookie と認証待ちの状態を 0600 で原子的に保存する。失敗してもログインは止めない。"""
+        if self.cookie_path is None:
+            return
+        payload = {
+            "awaiting_verification": self._awaiting_verification,
+            "cookies": [
+                {
+                    "name": c.name,
+                    "value": c.value,
+                    "domain": c.domain,
+                    "path": c.path,
+                }
+                for c in self.session.cookies
+            ],
+        }
+        tmp = self.cookie_path.with_suffix(".tmp")
+        try:
+            self.cookie_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                os.fchmod(f.fileno(), 0o600)
+                json.dump(payload, f)
+            tmp.replace(self.cookie_path)
+        except OSError:
+            logger.warning("Failed to save cookie file")
+
+    def _read_verification_code(self) -> str | None:
+        """運用者が置いた本人認証のコードを返す。未提供 (ファイルなし・空) なら None。"""
+        path = self.verification_code_path
+        if path is None or not path.exists():
+            return None
+        return path.read_text(encoding="utf-8").strip() or None
+
+    def has_verification_code(self) -> bool:
+        """本人認証のコードが提供されているか。ファイルは読むだけで消さない。
+
+        読めないファイルは未提供として扱う。待機ループは `run_cycle` の例外処理の外で
+        呼ばれるため、ここで例外を送出すると常駐プロセスが落ちる。
+        """
+        try:
+            return self._read_verification_code() is not None
+        except (OSError, ValueError):
+            logger.warning("Failed to read verification code file")
+            return False
+
+    def _discard_verification_code(self) -> None:
+        """ワンタイムコードのファイルを削除する。拒否されたコードを送り直さないため。"""
+        try:
+            self.verification_code_path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Failed to delete verification code file")
+
+    def _verify(self, page: requests.Response) -> None:
+        """本人認証ページ `page` に対し、提供されたコードを送って認証を完了する。"""
+        code = self._read_verification_code()
+        if code is None:
+            self._awaiting_verification = True
+            raise VerificationRequired("Email verification code is required")
+        m = CSRF_RE.search(page.text)
+        if not m:
+            raise LoginError("CSRF token not found on verification page")
+
+        r = self.session.post(
+            f"{BASE_URL}{VERIFICATION_PATH}",
+            data={"_csrfToken": m.group(1), VERIFICATION_CODE_FIELD: code},
+            timeout=30,
+        )
+        self._discard_verification_code()
+        self._awaiting_verification = False
+        r.raise_for_status()
+        if not _has_logout_link(r):
+            raise LoginError("Verification code was rejected")
+        logger.info("Email verification succeeded")
+
     def login(self) -> None:
         """asken.jp に認証し、失敗したら LoginError を送出する。
+
+        本人認証 (メール認証コード) が必要で、コードが未提供なら VerificationRequired を
+        送出する。終了時は成否にかかわらず Cookie を保存する。
+        """
+        try:
+            self._login()
+        finally:
+            self._save_cookies()
+
+    def _login(self) -> None:
+        """`login` の本体。
 
         セッションの既存 Cookie がすでに認証済みなら何もしない。その場合 asken.jp は
         `GET /login` に対してログインフォームを返さず、トップページへリダイレクトする。
@@ -173,15 +314,23 @@ class AskenClient:
         リダイレクトと、遷移先ページの「ログアウト」リンクの目印の両方が揃って
         初めて認証済みとみなす。
         """
+        if self._awaiting_verification:
+            r = self.session.get(f"{BASE_URL}{VERIFICATION_PATH}", timeout=30)
+            r.raise_for_status()
+            if _is_verification_page(r):
+                self._verify(r)
+                return
+            self._awaiting_verification = False
+
         r = self.session.get(f"{BASE_URL}/login", timeout=30)
         r.raise_for_status()
+        if _is_verification_page(r):
+            self._verify(r)
+            return
         redirected_away_from_login = (
             r.history and urlparse(r.url).path.rstrip("/") != "/login"
         )
-        already_logged_in = redirected_away_from_login and (
-            "ログアウト" in r.text or "logout" in r.text.lower()
-        )
-        if already_logged_in:
+        if redirected_away_from_login and _has_logout_link(r):
             return
         m = CSRF_RE.search(r.text)
         if not m:
@@ -199,7 +348,9 @@ class AskenClient:
             timeout=30,
         )
         r2.raise_for_status()
-        if "ログアウト" not in r2.text and "logout" not in r2.text.lower():
+        if _is_verification_page(r2):
+            self._verify(r2)
+        elif not _has_logout_link(r2):
             raise LoginError("Login failed (no logout link found in response)")
 
     def fetch_meal(self, meal_type: str, date: str) -> MealRecord:

@@ -27,7 +27,18 @@ class StateTest(unittest.TestCase):
             original = b'{"2026-01-01": '
             path.write_bytes(original)
             config = main.Config(
-                "user", "password", "webhook", 1, 60, path, path.parent, True
+                "user",
+                "password",
+                "webhook",
+                1,
+                60,
+                path,
+                path.parent,
+                True,
+                path.parent / "cookies.json",
+                path.parent / "verification_code.txt",
+                60,
+                10800,
             )
             with (
                 mock.patch.object(

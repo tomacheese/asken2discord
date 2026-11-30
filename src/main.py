@@ -17,6 +17,7 @@ import logging
 import os
 import signal
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -26,7 +27,13 @@ import requests
 import sentry_sdk
 from sentry_sdk.integrations.logging import LoggingIntegration
 
-from asken_client import MEAL_TYPES, AskenClient, LoginError, MealRecord
+from asken_client import (
+    MEAL_TYPES,
+    AskenClient,
+    LoginError,
+    MealRecord,
+    VerificationRequired,
+)
 from discord_client import DiscordError, DiscordWebhookClient, MessageNotFound
 from message_builder import build_meal_message, build_summary_embed
 from record_store import build_record, save_record
@@ -76,6 +83,10 @@ class Config:
     state_path: Path
     data_dir: Path
     run_once: bool
+    cookie_path: Path
+    verification_code_path: Path
+    verification_poll_interval_seconds: int
+    verification_poll_timeout_seconds: int
 
     @classmethod
     def from_env(cls) -> Config:
@@ -85,7 +96,7 @@ class Config:
         秘匿情報でない変数の既定値は Dockerfile の ENV にあるため、コード側で
         二重に既定値を持たず、ここでは必須として読む。
         """
-        return cls(
+        config = cls(
             asken_username=os.environ["ASKEN_USERNAME"],
             asken_password=os.environ["ASKEN_PASSWORD"],
             discord_webhook=os.environ["DISCORD_WEBHOOK"],
@@ -95,7 +106,45 @@ class Config:
             data_dir=Path(os.environ["DATA_DIR"]),
             run_once=os.environ.get("RUN_ONCE", "").lower()
             in ("1", "true", "yes"),
+            cookie_path=Path(os.environ["COOKIE_FILE"]),
+            verification_code_path=Path(os.environ["VERIFICATION_CODE_FILE"]),
+            verification_poll_interval_seconds=int(
+                os.environ["VERIFICATION_POLL_INTERVAL_SECONDS"]
+            ),
+            verification_poll_timeout_seconds=int(
+                os.environ["VERIFICATION_POLL_TIMEOUT_SECONDS"]
+            ),
         )
+        if config.verification_poll_interval_seconds <= 0:
+            raise ValueError(
+                "VERIFICATION_POLL_INTERVAL_SECONDS must be positive, got "
+                f"{config.verification_poll_interval_seconds}"
+            )
+        if config.verification_poll_timeout_seconds < 0:
+            raise ValueError(
+                "VERIFICATION_POLL_TIMEOUT_SECONDS must not be negative, got "
+                f"{config.verification_poll_timeout_seconds}"
+            )
+        return config
+
+
+def wait_for_verification_code(
+    client: AskenClient, *, interval: float, timeout: float
+) -> bool:
+    """本人認証のコードが置かれるまで待つ。置かれたら True、上限超過・停止要求なら False。
+
+    確認はコードファイルの有無だけで、あすけんへは何も送らない。待ちの間に資格情報の
+    再送信や認証メールの再送を起こさないため。
+    """
+    deadline = time.monotonic() + timeout
+    while not _shutdown.is_set():
+        if client.has_verification_code():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        _shutdown.wait(min(interval, remaining))
+    return False
 
 
 def content_hash(meal: MealRecord) -> str:
@@ -322,11 +371,17 @@ def main() -> None:
     signal.signal(signal.SIGINT, _request_shutdown)
 
     with (
-        AskenClient(config.asken_username, config.asken_password) as client,
+        AskenClient(
+            config.asken_username,
+            config.asken_password,
+            cookie_path=config.cookie_path,
+            verification_code_path=config.verification_code_path,
+        ) as client,
         DiscordWebhookClient(config.discord_webhook) as discord,
     ):
         while not _shutdown.is_set():
             state = state_store.load_state(config.state_path)
+            awaiting_code = False
             try:
                 state = run_cycle(
                     client,
@@ -334,6 +389,14 @@ def main() -> None:
                     state,
                     num_days=config.track_days,
                     data_dir=config.data_dir,
+                )
+            except VerificationRequired:
+                awaiting_code = True
+                # 毎サイクルのスタックトレースと Sentry イベントを避けるため警告に留める。
+                logger.warning(
+                    "Waiting for asken.jp email verification code: "
+                    "write it to %s",
+                    config.verification_code_path,
                 )
             except LoginError:
                 logger.exception("Login to asken.jp failed")
@@ -345,6 +408,22 @@ def main() -> None:
 
             if config.run_once:
                 break
+            if awaiting_code:
+                # コードの有効期限が通常の取得間隔より短いと、次サイクルまで待つ間に
+                # 期限切れ・再発行を繰り返す。置かれ次第、同じセッションで送信する。
+                if wait_for_verification_code(
+                    client,
+                    interval=config.verification_poll_interval_seconds,
+                    timeout=config.verification_poll_timeout_seconds,
+                ):
+                    continue
+                if _shutdown.is_set():
+                    break
+                logger.warning(
+                    "Gave up waiting for asken.jp email verification code "
+                    "after %s seconds",
+                    config.verification_poll_timeout_seconds,
+                )
             logger.info(
                 "Sleeping %s seconds until next cycle", config.interval_seconds
             )
