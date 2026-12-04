@@ -3,11 +3,15 @@ from unittest import mock
 
 from asken_client import AskenClient
 
+MEAL_URL = "https://www.asken.jp/wsp/meal/lunch/2026-11-15"
+
 
 class FetchMealTest(unittest.TestCase):
     def test_空の食事データを正しく取得する(self):
         with AskenClient("user", "password") as client:
-            response = mock.Mock(text="V2WspMeal.eatDatas = {};")
+            response = mock.Mock(
+                text="V2WspMeal.eatDatas = {};", url=MEAL_URL
+            )
             with mock.patch.object(
                 client.session, "get", return_value=response
             ):
@@ -21,7 +25,7 @@ class FetchMealTest(unittest.TestCase):
                 "V2WspMeal.eatDatas = {invalid};",
             ):
                 with self.subTest(body=body):
-                    response = mock.Mock(text=body)
+                    response = mock.Mock(text=body, url=MEAL_URL)
                     with mock.patch.object(
                         client.session, "get", return_value=response
                     ):
