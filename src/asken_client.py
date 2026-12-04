@@ -35,6 +35,7 @@ MEAL_LABEL = {
 EAT_DATAS_RE = re.compile(r"V2WspMeal\.eatDatas\s*=\s*(\{.*?\});", re.DOTALL)
 CSRF_RE = re.compile(r'name="_csrfToken"\s+value="([^"]+)"')
 VERIFICATION_CODE_FIELD = "LoginVerification[code]"
+LOGIN_PASSWORD_FIELD = "CustomerMember[passwd_plain]"
 VERIFICATION_PATH = "/login/verify"
 PHOTO_PATH_RE = re.compile(r"/meal_photo/my_photo/[^\"'\s]+")
 SUMMARY_COMMENT_RE = re.compile(
@@ -146,12 +147,38 @@ class VerificationRequired(LoginError):
     """ログイン後の本人認証 (メール認証コード) が必要で、コードが未提供のときに送出する。"""
 
 
+class SessionExpired(LoginError):
+    """データ取得中に、ログイン画面または本人認証画面を受け取ったときに送出する。"""
+
+
+class UnexpectedPage(ValueError):
+    """認証済みの応答に、期待する解析マーカーが無いときに送出する。"""
+
+
 def _is_verification_page(response: requests.Response) -> bool:
     """応答が本人認証ページか。URL かコード入力欄のどちらかで判定する。"""
     return (
         urlparse(response.url).path.rstrip("/") == VERIFICATION_PATH
         or VERIFICATION_CODE_FIELD in response.text
     )
+
+
+def _is_login_page(response: requests.Response) -> bool:
+    """応答がログイン画面または本人認証ページか。"""
+    return (
+        urlparse(response.url).path.rstrip("/") == "/login"
+        or LOGIN_PASSWORD_FIELD in response.text
+        or _is_verification_page(response)
+    )
+
+
+def _ensure_not_login_page(response: requests.Response, date: str) -> None:
+    """ログイン画面を受け取っていたら SessionExpired を送出する。"""
+    if _is_login_page(response):
+        raise SessionExpired(
+            f"Received login page while fetching {date} "
+            f"(path={urlparse(response.url).path})"
+        )
 
 
 def _has_logout_link(response: requests.Response) -> bool:
@@ -359,10 +386,13 @@ class AskenClient:
             f"{BASE_URL}/wsp/meal/{meal_type}/{date}", timeout=30
         )
         r.raise_for_status()
+        _ensure_not_login_page(r, date)
 
         m = EAT_DATAS_RE.search(r.text)
         if not m:
-            raise ValueError("Meal data not found in response")
+            raise UnexpectedPage(
+                f"Meal data not found in response for {meal_type} {date}"
+            )
         eat_datas = json.loads(m.group(1))
         items = []
         for item_hash, item in eat_datas.items():
@@ -401,6 +431,7 @@ class AskenClient:
         """
         r = self.session.get(f"{BASE_URL}/wsp/advice/{date}", timeout=30)
         r.raise_for_status()
+        _ensure_not_login_page(r, date)
         m = SUMMARY_COMMENT_RE.search(r.text)
         if not m:
             return None

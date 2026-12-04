@@ -255,11 +255,16 @@ def run_cycle(
 
     for date in track_dates(today, num_days):
         date_str = date.isoformat()
-        meals = {
-            meal_type: client.fetch_meal(meal_type, date_str)
-            for meal_type in MEAL_TYPES
-        }
-        summary = client.fetch_summary(date_str)
+        try:
+            meals = {
+                meal_type: client.fetch_meal(meal_type, date_str)
+                for meal_type in MEAL_TYPES
+            }
+            summary = client.fetch_summary(date_str)
+        except ValueError:
+            # 保存と投稿を飛ばし、直前の正常な record を保持する。
+            logger.exception("Failed to fetch %s", date_str)
+            continue
 
         # Discord 投稿のスキップ判定より前に保存し、投稿済みの日も毎サイクル更新する。
         try:

@@ -10,7 +10,14 @@ from unittest import mock
 import requests
 
 import main
-from asken_client import MEAL_LABEL, MEAL_TYPES, DailySummary, MealRecord
+from asken_client import (
+    MEAL_LABEL,
+    MEAL_TYPES,
+    DailySummary,
+    MealRecord,
+    SessionExpired,
+    UnexpectedPage,
+)
 from discord_client import DiscordError
 
 DATE = dt.date(2026, 11, 15)
@@ -233,6 +240,101 @@ class RunCycleRecordTest(unittest.TestCase):
             )
 
         self.assertEqual(client.fetch_summary.call_count, 2)
+
+
+PREV_DATE = DATE - dt.timedelta(days=1)
+PREV_DATE_STR = PREV_DATE.isoformat()
+
+
+class RunCycleUnexpectedPageTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(
+            main, "track_dates", return_value=[PREV_DATE, DATE]
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data_dir = Path(tmp.name)
+
+    def _client(self, failing_date, failing_meal_type, error):
+        meals = _meals()
+        client = _client(meals)
+
+        def fetch_meal(meal_type, date):
+            if date == failing_date and meal_type == failing_meal_type:
+                raise error
+            return meals[meal_type]
+
+        client.fetch_meal.side_effect = fetch_meal
+        return client
+
+    def _record_path(self, date_str):
+        return self.data_dir / date_str / "record.json"
+
+    def test_取得に失敗した日は_record_を保持して他の日を処理する(self):
+        previous = '{"date": "kept"}'
+        self._record_path(PREV_DATE_STR).parent.mkdir(parents=True)
+        self._record_path(PREV_DATE_STR).write_text(
+            previous, encoding="utf-8"
+        )
+        client = self._client(
+            PREV_DATE_STR, "dinner", UnexpectedPage("marker missing")
+        )
+        discord = mock.Mock()
+        discord.post_message.return_value = "new"
+        state = {}
+
+        with self.assertLogs("asken2discord", level="ERROR") as logs:
+            main.run_cycle(
+                client, discord, state, num_days=2, data_dir=self.data_dir
+            )
+
+        self.assertIn(f"Failed to fetch {PREV_DATE_STR}", logs.output[0])
+        self.assertEqual(
+            self._record_path(PREV_DATE_STR).read_text(encoding="utf-8"),
+            previous,
+        )
+        self.assertNotIn(PREV_DATE_STR, state)
+        record = json.loads(
+            self._record_path(DATE_STR).read_text(encoding="utf-8")
+        )
+        self.assertEqual(record["total_energy_kcal"], 687)
+        self.assertEqual(state[DATE_STR]["lunch"]["message_id"], "new")
+        self.assertEqual(discord.post_message.call_count, 2)
+
+    def test_一部の食事区分だけ失敗した日は_record_を作らない(self):
+        client = self._client(
+            PREV_DATE_STR, "dinner", UnexpectedPage("marker missing")
+        )
+
+        with self.assertLogs("asken2discord", level="ERROR"):
+            main.run_cycle(
+                client,
+                mock.Mock(),
+                {},
+                num_days=2,
+                data_dir=self.data_dir,
+            )
+
+        self.assertFalse(self._record_path(PREV_DATE_STR).exists())
+
+    def test_ログイン画面ならサイクルを中断する(self):
+        client = self._client(
+            PREV_DATE_STR, "breakfast", SessionExpired("login page")
+        )
+
+        with self.assertRaises(SessionExpired):
+            main.run_cycle(
+                client,
+                mock.Mock(),
+                {},
+                num_days=2,
+                data_dir=self.data_dir,
+            )
+
+        self.assertEqual(client.fetch_summary.call_count, 0)
+        self.assertFalse(self._record_path(DATE_STR).exists())
 
 
 if __name__ == "__main__":
