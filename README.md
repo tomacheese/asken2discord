@@ -1,6 +1,6 @@
 # asken2discord
 
-あすけんの食事記録を30分おきに取得し、Discord に Webhook 経由で投稿/編集する常駐アプリケーションです。ログインからデータ取得までを `requests` のみで行い、ブラウザ自動化は使いません。  
+あすけんの食事記録を30分おきに取得し、Discord に Webhook 経由で投稿/編集する常駐アプリケーションです。あすけんへのアクセス (ログインからデータ取得まで) は、サイトの bot 対策 (JavaScript チャレンジ) を通過するため、ヘッドレス Chromium (Playwright) 経由で行います。Discord へは通常の HTTP で投稿します。  
 食事はプレーンテキスト + 画像添付、1日の栄養サマリーは embed で投稿します。
 
 ## 仕組み
@@ -133,7 +133,9 @@ Waiting for asken.jp email verification code: write it to /data/verification_cod
 
 コードが置かれないまま `VERIFICATION_POLL_TIMEOUT_SECONDS` (既定 10800 秒 = 3 時間) を超えると、待つのをやめて通常のサイクルに戻ります。通常のサイクルの間隔 (`INTERVAL_SECONDS`) を空けた後、再び認証待ちになります。`RUN_ONCE=1` のときは待たずに終了します。
 
-認証待ちの間は、あすけんへは何も送らず (コードファイルの有無を確認するだけ)、資格情報を再送信せず認証コードのメールも再送しません。認証後の Cookie は `state/cookies.json` (パーミッション 0600) に保存され、コンテナを再作成しても再認証せずにログインできます。認証コードやパスワードはログに出力されません。
+認証待ちの間は、あすけんへは何も送らず (コードファイルの有無を確認するだけ)、資格情報を再送信せず認証コードのメールも再送しません。認証後のブラウザのセッション状態は `state/cookies.json` (パーミッション 0600) に保存され、コンテナを再作成しても再認証せずにログインできます。認証コードやパスワードはログに出力されません。
+
+`state/cookies.json` の形式は、ヘッドレス Chromium への移行に伴って変わりました。旧形式のファイルは無視されるため、このバージョンをデプロイした後の初回起動では、再ログインが 1 回必要で、メール認証コードの入力も 1 回求められます。
 
 ### 動作確認 (1サイクルだけ実行して終了)
 
@@ -149,7 +151,7 @@ docker run --rm \
   asken2discord
 ```
 
-`STATE_FILE` / `COOKIE_FILE` / `VERIFICATION_CODE_FILE` / `VERIFICATION_POLL_INTERVAL_SECONDS` / `VERIFICATION_POLL_TIMEOUT_SECONDS` / `DATA_DIR` / `ASKEN_TRACK_DAYS` / `INTERVAL_SECONDS` は Dockerfile の `ENV` で既定値が設定済みのため、通常は指定不要です。上書きしたい場合のみ `-e VAR=value` を渡してください。
+`STATE_FILE` / `COOKIE_FILE` / `CHROMIUM_PATH` / `VERIFICATION_CODE_FILE` / `VERIFICATION_POLL_INTERVAL_SECONDS` / `VERIFICATION_POLL_TIMEOUT_SECONDS` / `DATA_DIR` / `ASKEN_TRACK_DAYS` / `INTERVAL_SECONDS` は Dockerfile の `ENV` で既定値が設定済みのため、通常は指定不要です。上書きしたい場合のみ `-e VAR=value` を渡してください。
 
 コンテナは非 root ユーザー (uid 1000) で動作します。ホスト側ユーザーの uid が 1000 でない場合、バインドマウントした `state` / `data` への書き込みが権限エラーになることがあります。その場合は `--user "$(id -u):$(id -g)"` を付けて実行してください。
 
@@ -163,7 +165,8 @@ docker run --rm \
 | `ASKEN_TRACK_DAYS` | `2` | 追跡する日数 (今日を含めて遡る日数) |
 | `INTERVAL_SECONDS` | `1800` | 取得サイクルの間隔 (秒) |
 | `STATE_FILE` | `/state/state.json` | 投稿済みメッセージの状態を保存するファイル |
-| `COOKIE_FILE` | `/state/cookies.json` | セッション Cookie と本人認証の待機状態を保存するファイル |
+| `COOKIE_FILE` | `/state/cookies.json` | ブラウザのセッション状態 (Playwright の `storage_state`) と本人認証の待機状態を保存するファイル |
+| `CHROMIUM_PATH` | `/usr/bin/chromium` | Chromium の実行ファイルのパス |
 | `VERIFICATION_CODE_FILE` | `/data/verification_code.txt` | 本人認証のコードを書くファイル (読み取り後に削除される) |
 | `VERIFICATION_POLL_INTERVAL_SECONDS` | `60` | 本人認証待ちの間、コードファイルの出現を確認する間隔 (秒、1 以上) |
 | `VERIFICATION_POLL_TIMEOUT_SECONDS` | `10800` | 本人認証待ちの上限 (秒、0 以上)。超えると通常のサイクルに戻る |

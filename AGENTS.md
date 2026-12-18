@@ -20,7 +20,8 @@
 ## アーキテクチャ
 
 - `src/main.py`: 設定読み込み、サイクルのループ、変更検知、投稿・編集の制御。スケジューリングは cron ではなくこのプロセスのループで行う。
-- `src/asken_client.py`: `requests` だけで asken.jp にログインし、食事記録と日次サマリーを HTML から解析する。ブラウザ自動化は使わない。
+- `src/asken_client.py`: ヘッドレス Chromium の `Browser` 境界 (`requests` は使わない) 経由で asken.jp にログインし、食事記録と日次サマリーを HTML から解析する。
+- `src/browser.py`: `Browser` プロトコル (`get` / `submit_form` / `get_bytes` / `storage_state` / `close`) と `PlaywrightBrowser`。Chromium (`CHROMIUM_PATH`) を最初の呼び出しで遅延起動し、Playwright のエラーを `FetchError` に変換する。開ける URL は `https://www.asken.jp` 配下のみ。
 - `src/discord_client.py`: Discord Webhook の投稿 (`?wait=true`) と編集 (PATCH)。
 - `src/message_builder.py`: 食事メッセージ (プレーンテキスト + 画像) と日次サマリー (embed) の組み立て。
 - `src/state.py`: 投稿済みメッセージの内容ハッシュとメッセージ ID を `STATE_FILE` に永続化する。

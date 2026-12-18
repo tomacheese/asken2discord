@@ -34,6 +34,7 @@ from asken_client import (
     MealRecord,
     VerificationRequired,
 )
+from browser import FetchError, PlaywrightBrowser
 from discord_client import DiscordError, DiscordWebhookClient, MessageNotFound
 from message_builder import build_meal_message, build_summary_embed
 from record_store import build_record, save_record
@@ -85,6 +86,7 @@ class Config:
     run_once: bool
     cookie_path: Path
     verification_code_path: Path
+    chromium_path: str
     verification_poll_interval_seconds: int
     verification_poll_timeout_seconds: int
 
@@ -108,6 +110,7 @@ class Config:
             in ("1", "true", "yes"),
             cookie_path=Path(os.environ["COOKIE_FILE"]),
             verification_code_path=Path(os.environ["VERIFICATION_CODE_FILE"]),
+            chromium_path=os.environ["CHROMIUM_PATH"],
             verification_poll_interval_seconds=int(
                 os.environ["VERIFICATION_POLL_INTERVAL_SECONDS"]
             ),
@@ -223,7 +226,7 @@ def _download_photos(
 ) -> list[tuple[str, bytes]]:
     """食事の写真をダウンロードし、Discord 添付用の (ファイル名, バイト列) を返す。
 
-    ダウンロードの失敗は `requests.RequestException` として送出する。ローカル保存の
+    ダウンロードの失敗は `FetchError` として送出する。ローカル保存の
     失敗はログに残すだけで続行する。保存は Discord 投稿を止める理由にならないため。
     """
     photo_files = []
@@ -290,7 +293,7 @@ def run_cycle(
                 photo_files = _download_photos(
                     client, data_dir, date_str, meal_type, meal
                 )
-            except requests.RequestException:
+            except FetchError:
                 logger.exception(
                     "Failed to download photo for %s %s", date_str, meal_type
                 )
@@ -379,6 +382,9 @@ def main() -> None:
         AskenClient(
             config.asken_username,
             config.asken_password,
+            browser_factory=lambda state: PlaywrightBrowser(
+                config.chromium_path, state
+            ),
             cookie_path=config.cookie_path,
             verification_code_path=config.verification_code_path,
         ) as client,

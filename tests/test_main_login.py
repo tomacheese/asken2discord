@@ -24,6 +24,7 @@ ENV = {
     "DATA_DIR": "/data",
     "COOKIE_FILE": str(COOKIE_PATH),
     "VERIFICATION_CODE_FILE": str(CODE_PATH),
+    "CHROMIUM_PATH": "/usr/bin/chromium",
     "VERIFICATION_POLL_INTERVAL_SECONDS": str(POLL_INTERVAL),
     "VERIFICATION_POLL_TIMEOUT_SECONDS": str(POLL_TIMEOUT),
 }
@@ -41,6 +42,7 @@ def _config(*, run_once, interval=60):
         run_once,
         COOKIE_PATH,
         CODE_PATH,
+        "/usr/bin/chromium",
         POLL_INTERVAL,
         POLL_TIMEOUT,
     )
@@ -91,12 +93,21 @@ class VerificationRequiredTest(unittest.TestCase):
     def test_Cookieとコードのパスをクライアントへ渡す(self):
         client_class, _ = _run_main(VerificationRequired("x"))
 
-        client_class.assert_called_once_with(
-            "user",
-            "password",
-            cookie_path=COOKIE_PATH,
-            verification_code_path=CODE_PATH,
-        )
+        client_class.assert_called_once()
+        call = client_class.call_args
+        self.assertEqual(call.args, ("user", "password"))
+        self.assertEqual(call.kwargs["cookie_path"], COOKIE_PATH)
+        self.assertEqual(call.kwargs["verification_code_path"], CODE_PATH)
+
+    def test_ブラウザは設定のChromiumパスと保存済み状態で作る(self):
+        client_class, _ = _run_main(VerificationRequired("x"))
+        factory = client_class.call_args.kwargs["browser_factory"]
+
+        browser = factory({"cookies": ["saved"]})
+
+        self.assertIsInstance(browser, main.PlaywrightBrowser)
+        self.assertEqual(browser._executable_path, "/usr/bin/chromium")
+        self.assertEqual(browser.storage_state(), {"cookies": ["saved"]})
 
     def test_RUN_ONCEではコードの出現を待たない(self):
         _, wait_for_code = _run_main(VerificationRequired("x"))
@@ -293,6 +304,18 @@ class ConfigFromEnvTest(unittest.TestCase):
             str(ctx.exception),
             "VERIFICATION_POLL_TIMEOUT_SECONDS must not be negative, got -1",
         )
+
+    def test_CHROMIUM_PATHを環境変数から読む(self):
+        with mock.patch.dict(os.environ, ENV, clear=True):
+            config = main.Config.from_env()
+
+        self.assertEqual(config.chromium_path, "/usr/bin/chromium")
+
+    def test_CHROMIUM_PATHが未設定ならKeyError(self):
+        env = {k: v for k, v in ENV.items() if k != "CHROMIUM_PATH"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(KeyError):
+                main.Config.from_env()
 
     def test_待機の環境変数が未設定ならKeyError(self):
         env = {

@@ -7,8 +7,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import requests
-
 import main
 from asken_client import (
     MEAL_LABEL,
@@ -18,6 +16,7 @@ from asken_client import (
     SessionExpired,
     UnexpectedPage,
 )
+from browser import FetchError
 from discord_client import DiscordError
 
 DATE = dt.date(2026, 11, 15)
@@ -169,7 +168,7 @@ class RunCycleRecordTest(unittest.TestCase):
             "breakfast", "朝食", items=[ITEM], photo_urls=["/p/1"]
         )
         client = _client(meals)
-        client.download_photo.side_effect = requests.RequestException("boom")
+        client.download_photo.side_effect = FetchError("boom")
         discord = mock.Mock()
         discord.post_message.return_value = "new"
         state = {}
