@@ -12,6 +12,7 @@ ENV PYTHONUNBUFFERED=1 \
     ASKEN_TRACK_DAYS=2 \
     INTERVAL_SECONDS=1800
 
+# hadolint ignore=DL3008
 RUN apt-get update \
     && apt-get install -y --no-install-recommends chromium \
     && rm -rf /var/lib/apt/lists/*
