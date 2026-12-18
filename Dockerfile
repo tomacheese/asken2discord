@@ -7,9 +7,15 @@ ENV PYTHONUNBUFFERED=1 \
     VERIFICATION_CODE_FILE=/data/verification_code.txt \
     VERIFICATION_POLL_INTERVAL_SECONDS=60 \
     VERIFICATION_POLL_TIMEOUT_SECONDS=10800 \
+    CHROMIUM_PATH=/usr/bin/chromium \
     DATA_DIR=/data \
     ASKEN_TRACK_DAYS=2 \
     INTERVAL_SECONDS=1800
+
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 

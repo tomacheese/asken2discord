@@ -37,6 +37,7 @@ class StateTest(unittest.TestCase):
                 True,
                 path.parent / "cookies.json",
                 path.parent / "verification_code.txt",
+                "/usr/bin/chromium",
                 60,
                 10800,
             )

@@ -1,9 +1,9 @@
 """想定外ページ (ログイン画面など) の検出と、サマリー取得のテスト。"""
 
 import unittest
-from unittest import mock
 
 from asken_client import AskenClient, SessionExpired, UnexpectedPage
+from fake_browser import FakeBrowser, factory_for, page
 
 BASE = "https://www.asken.jp"
 DATE = "2026-11-15"
@@ -19,61 +19,55 @@ LOGIN_PAGES = {
 }
 
 
-def _fetch(client, method, url, text, *args):
-    response = mock.Mock(url=url, text=text)
-    with mock.patch.object(client.session, "get", return_value=response):
-        return getattr(client, method)(*args)
+def _client(url, text):
+    """`url` のどの取得にも同じページを返すクライアント。"""
+    pages = {
+        f"{BASE}/wsp/meal/lunch/{DATE}": page(url, text),
+        f"{BASE}/wsp/advice/{DATE}": page(url, text),
+    }
+    browser = FakeBrowser(pages=pages)
+    return AskenClient(
+        "user", "password", browser_factory=factory_for(browser)
+    )
+
+
+def _fetch(client, method, *args):
+    return getattr(client, method)(*args)
 
 
 class SessionExpiredTest(unittest.TestCase):
     def test_ログイン画面を取得したら_SessionExpired_を送出する(self):
-        with AskenClient("user", "password") as client:
-            for name, (url, text) in LOGIN_PAGES.items():
-                body = text + EMPTY_MEAL
-                for method, args in (
-                    ("fetch_meal", ("lunch", DATE)),
-                    ("fetch_summary", (DATE,)),
-                ):
-                    with self.subTest(page=name, method=method):
+        for name, (url, text) in LOGIN_PAGES.items():
+            body = text + EMPTY_MEAL
+            for method, args in (
+                ("fetch_meal", ("lunch", DATE)),
+                ("fetch_summary", (DATE,)),
+            ):
+                with self.subTest(page=name, method=method):
+                    with _client(url, body) as client:
                         with self.assertRaises(SessionExpired):
-                            _fetch(client, method, url, body, *args)
+                            _fetch(client, method, *args)
 
 
 class UnexpectedPageTest(unittest.TestCase):
     def test_食事マーカーが無い認証済みページは_UnexpectedPage(self):
-        with AskenClient("user", "password") as client:
+        with _client(
+            f"{BASE}/wsp/meal/lunch/{DATE}", "<html>error</html>"
+        ) as client:
             with self.assertRaisesRegex(
                 UnexpectedPage,
                 "Meal data not found in response for lunch 2026-11-15",
             ):
-                _fetch(
-                    client,
-                    "fetch_meal",
-                    f"{BASE}/wsp/meal/lunch/{DATE}",
-                    "<html>error</html>",
-                    "lunch",
-                    DATE,
-                )
+                _fetch(client, "fetch_meal", "lunch", DATE)
 
     def test_空の食事は空の_MealRecord_を返す(self):
-        with AskenClient("user", "password") as client:
-            meal = _fetch(
-                client,
-                "fetch_meal",
-                f"{BASE}/wsp/meal/lunch/{DATE}",
-                EMPTY_MEAL,
-                "lunch",
-                DATE,
-            )
+        with _client(f"{BASE}/wsp/meal/lunch/{DATE}", EMPTY_MEAL) as client:
+            meal = _fetch(client, "fetch_meal", "lunch", DATE)
         self.assertFalse(meal.has_content)
 
     def test_サマリーが無い認証済みページは_None(self):
-        with AskenClient("user", "password") as client:
-            summary = _fetch(
-                client,
-                "fetch_summary",
-                f"{BASE}/wsp/advice/{DATE}",
-                "<html>no advice</html>",
-                DATE,
-            )
+        with _client(
+            f"{BASE}/wsp/advice/{DATE}", "<html>no advice</html>"
+        ) as client:
+            summary = _fetch(client, "fetch_summary", DATE)
         self.assertIsNone(summary)

@@ -1,4 +1,4 @@
-"""あすけんの本人認証 (メール認証コード) と Cookie 永続化のテスト。"""
+"""あすけんの本人認証 (メール認証コード) とセッション状態の永続化のテスト。"""
 
 import json
 import os
@@ -9,8 +9,12 @@ from pathlib import Path
 from unittest import mock
 
 from asken_client import AskenClient, LoginError, VerificationRequired
+from browser import FetchError
+from fake_browser import FakeBrowser, factory_for, page
 
 BASE = "https://www.asken.jp"
+LOGIN_URL = f"{BASE}/login"
+VERIFY_URL = f"{BASE}/login/verify"
 PASSWORD = "pw-secret"
 CODE = "123456"
 
@@ -24,10 +28,11 @@ VERIFY_FORM = (
 )
 LOGGED_IN = '<a href="/logout">ログアウト</a>'
 
-
-def _resp(url, text, redirected=False):
-    history = [object()] if redirected else []
-    return mock.Mock(url=url, text=text, history=history)
+LOGIN_FIELDS = {
+    "CustomerMember[email]": "user",
+    "CustomerMember[passwd_plain]": PASSWORD,
+}
+VERIFY_FIELDS = {"LoginVerification[code]": CODE}
 
 
 class _ClientTestCase(unittest.TestCase):
@@ -37,113 +42,205 @@ class _ClientTestCase(unittest.TestCase):
         self.cookie_path = Path(tmp.name) / "cookies.json"
         self.code_path = Path(tmp.name) / "verification_code.txt"
 
-    def make_client(self):
+    def make_client(self, browser=None):
+        self.browser = browser or FakeBrowser()
+        self.factory = factory_for(self.browser)
         client = AskenClient(
             "user",
             PASSWORD,
+            browser_factory=self.factory,
             cookie_path=self.cookie_path,
             verification_code_path=self.code_path,
         )
         self.addCleanup(client.close)
         return client
 
+    def saved(self):
+        return json.loads(self.cookie_path.read_text(encoding="utf-8"))
 
-class CookiePersistenceTest(_ClientTestCase):
-    def test_保存したCookieを新しいクライアントで復元する(self):
+
+class SessionPersistenceTest(_ClientTestCase):
+    def test_保存したstorage_stateを新しいクライアントのブラウザへ渡す(self):
         client = self.make_client()
-        client.session.cookies.set(
-            "sid", "v1", domain="www.asken.jp", path="/"
-        )
-        client._save_cookies()
+        client._browser.state = {"cookies": [{"name": "sid", "value": "v1"}]}
+        client._save_session()
 
-        restored = self.make_client()
+        self.make_client()
 
         self.assertEqual(
-            restored.session.cookies.get(
-                "sid", domain="www.asken.jp", path="/"
-            ),
-            "v1",
+            self.factory.passed,
+            [{"cookies": [{"name": "sid", "value": "v1"}]}],
         )
 
-    def test_Cookieファイルのパーミッションは0600(self):
-        client = self.make_client()
-        client._save_cookies()
+    def test_保存ファイルのパーミッションは0600(self):
+        self.make_client()._save_session()
 
         mode = stat.S_IMODE(os.stat(self.cookie_path).st_mode)
         self.assertEqual(mode, 0o600)
 
+    def test_保存ファイルの形式(self):
+        client = self.make_client()
+        client._awaiting_verification = True
+        client._save_session()
+
+        self.assertEqual(
+            self.saved(),
+            {"awaiting_verification": True, "storage_state": {"cookies": []}},
+        )
+
     def test_認証待ちフラグを保存して復元する(self):
         client = self.make_client()
         client._awaiting_verification = True
-        client._save_cookies()
+        client._save_session()
 
         self.assertTrue(self.make_client()._awaiting_verification)
 
-    def test_壊れたCookieファイルは警告して無視する(self):
+    def test_ファイルがなければ状態なしでブラウザを作る(self):
+        self.make_client()
+
+        self.assertEqual(self.factory.passed, [None])
+
+    def test_壊れた保存ファイルは警告して無視する(self):
         self.cookie_path.write_text("{broken", encoding="utf-8")
 
         with self.assertLogs("asken_client", level="WARNING"):
             client = self.make_client()
 
-        self.assertEqual(len(client.session.cookies), 0)
+        self.assertEqual(self.factory.passed, [None])
         self.assertFalse(client._awaiting_verification)
 
-    def test_形式が違うCookieファイルは警告して無視する(self):
+    def test_旧形式の保存ファイルは警告して無視する(self):
         self.cookie_path.write_text(
-            json.dumps({"awaiting_verification": True, "cookies": [{}]}),
+            json.dumps(
+                {
+                    "awaiting_verification": True,
+                    "cookies": [
+                        {
+                            "name": "sid",
+                            "value": "v1",
+                            "domain": "www.asken.jp",
+                            "path": "/",
+                        }
+                    ],
+                }
+            ),
             encoding="utf-8",
         )
 
         with self.assertLogs("asken_client", level="WARNING"):
             client = self.make_client()
 
-        self.assertEqual(len(client.session.cookies), 0)
+        self.assertEqual(self.factory.passed, [None])
         self.assertFalse(client._awaiting_verification)
+
+    def test_storage_stateがオブジェクトでなければ警告して無視する(self):
+        self.cookie_path.write_text(
+            json.dumps(
+                {"awaiting_verification": True, "storage_state": ["x"]}
+            ),
+            encoding="utf-8",
+        )
+
+        with self.assertLogs("asken_client", level="WARNING"):
+            client = self.make_client()
+
+        self.assertEqual(self.factory.passed, [None])
+        self.assertFalse(client._awaiting_verification)
+
+    def test_loginは失敗しても状態を保存する(self):
+        client = self.make_client(
+            FakeBrowser(pages={LOGIN_URL: FetchError("down")})
+        )
+
+        with self.assertRaises(FetchError):
+            client.login()
+
+        self.assertEqual(
+            self.saved(),
+            {"awaiting_verification": False, "storage_state": {"cookies": []}},
+        )
+
+    def test_closeでブラウザを閉じる(self):
+        client = self.make_client()
+
+        client.close()
+
+        self.assertTrue(self.browser.closed)
 
 
 class LoginTest(_ClientTestCase):
-    def test_認証済みセッションはPOSTせずに終了する(self):
-        client = self.make_client()
-        home = _resp(f"{BASE}/", LOGGED_IN, redirected=True)
-        with mock.patch.object(
-            client.session, "get", return_value=home
-        ), mock.patch.object(client.session, "post") as post:
-            client.login()
+    def test_認証済みセッションは送信せずに終了する(self):
+        client = self.make_client(
+            FakeBrowser(pages={LOGIN_URL: page(f"{BASE}/", LOGGED_IN)})
+        )
 
-        post.assert_not_called()
+        client.login()
 
-    def test_通常のログインに成功する(self):
-        client = self.make_client()
-        with mock.patch.object(
-            client.session,
-            "get",
-            return_value=_resp(f"{BASE}/login", LOGIN_FORM),
-        ), mock.patch.object(
-            client.session,
-            "post",
-            return_value=_resp(f"{BASE}/", LOGGED_IN, redirected=True),
-        ):
-            client.login()
+        self.assertEqual(self.browser.submitted, [])
+
+    def test_ログインページのまま本文にログアウトがあっても認証済みとしない(self):
+        client = self.make_client(
+            FakeBrowser(
+                pages={LOGIN_URL: page(LOGIN_URL, LOGIN_FORM + LOGGED_IN)},
+                submits=[page(f"{BASE}/", LOGGED_IN)],
+            )
+        )
+
+        client.login()
+
+        self.assertEqual(self.browser.submitted, [LOGIN_FIELDS])
+
+    def test_通常のログインは資格情報だけを送る(self):
+        client = self.make_client(
+            FakeBrowser(
+                pages={LOGIN_URL: page(LOGIN_URL, LOGIN_FORM)},
+                submits=[page(f"{BASE}/", LOGGED_IN)],
+            )
+        )
+
+        client.login()
+
+        self.assertEqual(self.browser.submitted, [LOGIN_FIELDS])
 
     def test_ログイン失敗は従来のLoginError(self):
-        client = self.make_client()
-        with mock.patch.object(
-            client.session,
-            "get",
-            return_value=_resp(f"{BASE}/login", LOGIN_FORM),
-        ), mock.patch.object(
-            client.session,
-            "post",
-            return_value=_resp(f"{BASE}/login", LOGIN_FORM),
-        ):
-            with self.assertRaises(LoginError) as ctx:
-                client.login()
+        client = self.make_client(
+            FakeBrowser(
+                pages={LOGIN_URL: page(LOGIN_URL, LOGIN_FORM)},
+                submits=[page(LOGIN_URL, LOGIN_FORM)],
+            )
+        )
+
+        with self.assertRaises(LoginError) as ctx:
+            client.login()
 
         self.assertNotIsInstance(ctx.exception, VerificationRequired)
         self.assertEqual(
             str(ctx.exception),
             "Login failed (no logout link found in response)",
         )
+
+    def test_ログインページにCSRFトークンが無ければLoginErrorで送信しない(self):
+        client = self.make_client(
+            FakeBrowser(pages={LOGIN_URL: page(LOGIN_URL, "<html></html>")})
+        )
+
+        with self.assertRaises(LoginError) as ctx:
+            client.login()
+
+        self.assertEqual(
+            str(ctx.exception), "CSRF token not found on login page"
+        )
+        self.assertEqual(self.browser.submitted, [])
+
+    def test_ブラウザの失敗はFetchErrorのまま伝える(self):
+        client = self.make_client(
+            FakeBrowser(pages={LOGIN_URL: FetchError("HTTP 403 at /login")})
+        )
+
+        with self.assertRaises(FetchError) as ctx:
+            client.login()
+
+        self.assertEqual(str(ctx.exception), "HTTP 403 at /login")
 
 
 class HasVerificationCodeTest(_ClientTestCase):
@@ -184,81 +281,68 @@ class HasVerificationCodeTest(_ClientTestCase):
             self.assertFalse(client.has_verification_code())
 
     def test_パス未指定ならFalse(self):
-        with AskenClient("user", PASSWORD) as client:
+        browser = FakeBrowser()
+        with AskenClient(
+            "user", PASSWORD, browser_factory=factory_for(browser)
+        ) as client:
             self.assertFalse(client.has_verification_code())
 
 
 class VerificationTest(_ClientTestCase):
-    def _login_with_verify_redirect(self, client, verify_response=None):
-        """POST /login が本人認証ページへ遷移し、POST /login/verify が応じる状況。"""
-        posts = [
-            _resp(f"{BASE}/login/verify", VERIFY_FORM, redirected=True),
-        ]
-        if verify_response is not None:
-            posts.append(verify_response)
-        with mock.patch.object(
-            client.session,
-            "get",
-            return_value=_resp(f"{BASE}/login", LOGIN_FORM),
-        ), mock.patch.object(
-            client.session, "post", side_effect=posts
-        ) as post:
-            try:
-                client.login()
-            finally:
-                self.post = post
+    def _client_redirected_to_verify(self, verify_result=None):
+        """資格情報の送信が本人認証ページへ遷移し、コード送信が応じる状況。"""
+        submits = [page(VERIFY_URL, VERIFY_FORM)]
+        if verify_result is not None:
+            submits.append(verify_result)
+        return self.make_client(
+            FakeBrowser(
+                pages={LOGIN_URL: page(LOGIN_URL, LOGIN_FORM)},
+                submits=submits,
+            )
+        )
 
-    def test_ログイン後に本人認証ページへ遷移したらコードなしでVerificationRequired(self):
-        client = self.make_client()
+    def test_ログイン後に本人認証ページへ遷移したらコードなしでVerificationRequired(
+        self,
+    ):
+        client = self._client_redirected_to_verify()
 
         with self.assertRaises(VerificationRequired):
-            self._login_with_verify_redirect(client)
+            client.login()
 
-        self.assertEqual(self.post.call_count, 1)
-        self.assertEqual(self.post.call_args.args[0], f"{BASE}/login")
+        self.assertEqual(self.browser.submitted, [LOGIN_FIELDS])
+        self.assertTrue(client._awaiting_verification)
 
     def test_URLが本人認証ページなら本文が空でも検出する(self):
-        client = self.make_client()
-        with mock.patch.object(
-            client.session,
-            "get",
-            return_value=_resp(f"{BASE}/login", LOGIN_FORM),
-        ), mock.patch.object(
-            client.session,
-            "post",
-            return_value=_resp(f"{BASE}/login/verify", "<html></html>"),
-        ):
-            with self.assertRaises(VerificationRequired):
-                client.login()
+        client = self.make_client(
+            FakeBrowser(
+                pages={LOGIN_URL: page(LOGIN_URL, LOGIN_FORM)},
+                submits=[page(VERIFY_URL, "<html></html>")],
+            )
+        )
+
+        with self.assertRaises(VerificationRequired):
+            client.login()
 
     def test_コード入力欄があれば別URLでも検出する(self):
-        client = self.make_client()
-        with mock.patch.object(
-            client.session,
-            "get",
-            return_value=_resp(f"{BASE}/login", VERIFY_FORM),
-        ), mock.patch.object(client.session, "post") as post:
-            with self.assertRaises(VerificationRequired):
-                client.login()
+        client = self.make_client(
+            FakeBrowser(pages={LOGIN_URL: page(LOGIN_URL, VERIFY_FORM)})
+        )
 
-        post.assert_not_called()
+        with self.assertRaises(VerificationRequired):
+            client.login()
+
+        self.assertEqual(self.browser.submitted, [])
 
     def test_コードがあれば本人認証を完了してファイルを削除する(self):
         self.code_path.write_text(f"  {CODE}\n", encoding="utf-8")
-        client = self.make_client()
+        client = self._client_redirected_to_verify(
+            page(f"{BASE}/", LOGGED_IN)
+        )
 
         with self.assertLogs("asken_client", level="INFO") as logs:
-            self._login_with_verify_redirect(
-                client, _resp(f"{BASE}/", LOGGED_IN, redirected=True)
-            )
+            client.login()
 
-        self.assertEqual(self.post.call_count, 2)
-        verify_call = self.post.call_args_list[1]
-        self.assertEqual(verify_call.args[0], f"{BASE}/login/verify")
-        self.assertEqual(
-            verify_call.kwargs["data"],
-            {"_csrfToken": "csrf-verify", "LoginVerification[code]": CODE},
-        )
+        self.assertEqual(self.browser.submitted, [LOGIN_FIELDS, VERIFY_FIELDS])
         self.assertFalse(self.code_path.exists())
         self.assertFalse(client._awaiting_verification)
         output = "\n".join(logs.output)
@@ -267,12 +351,12 @@ class VerificationTest(_ClientTestCase):
 
     def test_コードが拒否されたらLoginErrorでファイルを削除する(self):
         self.code_path.write_text(CODE, encoding="utf-8")
-        client = self.make_client()
+        client = self._client_redirected_to_verify(
+            page(VERIFY_URL, VERIFY_FORM)
+        )
 
         with self.assertRaises(LoginError) as ctx:
-            self._login_with_verify_redirect(
-                client, _resp(f"{BASE}/login/verify", VERIFY_FORM)
-            )
+            client.login()
 
         self.assertNotIsInstance(ctx.exception, VerificationRequired)
         self.assertEqual(
@@ -283,104 +367,124 @@ class VerificationTest(_ClientTestCase):
 
     def test_空のコードファイルは未提供として扱う(self):
         self.code_path.write_text(" \n", encoding="utf-8")
-        client = self.make_client()
+        client = self._client_redirected_to_verify()
 
         with self.assertRaises(VerificationRequired):
-            self._login_with_verify_redirect(client)
+            client.login()
 
-        self.assertEqual(self.post.call_count, 1)
+        self.assertEqual(self.browser.submitted, [LOGIN_FIELDS])
+
+    def test_本人認証ページにCSRFトークンが無ければLoginError(self):
+        self.code_path.write_text(CODE, encoding="utf-8")
+        client = self.make_client(
+            FakeBrowser(
+                pages={LOGIN_URL: page(LOGIN_URL, LOGIN_FORM)},
+                submits=[page(VERIFY_URL, "<html></html>")],
+            )
+        )
+
+        with self.assertRaises(LoginError) as ctx:
+            client.login()
+
+        self.assertEqual(
+            str(ctx.exception), "CSRF token not found on verification page"
+        )
+        self.assertTrue(self.code_path.exists())
+
+    def test_コード送信がFetchErrorならコードと認証待ちを残す(self):
+        self.code_path.write_text(CODE, encoding="utf-8")
+        client = self._client_redirected_to_verify(FetchError("browser down"))
+
+        with self.assertRaises(FetchError):
+            client.login()
+
+        self.assertTrue(self.code_path.exists())
+        self.assertTrue(client._awaiting_verification)
+        self.assertEqual(self.saved()["awaiting_verification"], True)
 
     def test_例外メッセージにコードとパスワードを含めない(self):
         self.code_path.write_text(CODE, encoding="utf-8")
-        client = self.make_client()
+        client = self._client_redirected_to_verify(
+            page(VERIFY_URL, VERIFY_FORM)
+        )
 
         with self.assertRaises(LoginError) as ctx:
-            self._login_with_verify_redirect(
-                client, _resp(f"{BASE}/login/verify", VERIFY_FORM)
-            )
+            client.login()
 
         self.assertNotIn(CODE, str(ctx.exception))
         self.assertNotIn(PASSWORD, str(ctx.exception))
 
 
 class AwaitingVerificationTest(_ClientTestCase):
-    def _get_by_url(self, mapping):
-        return lambda url, **kwargs: mapping[url]
-
-    def test_認証待ちの間は資格情報をPOSTせず本人認証ページだけを取得する(self):
-        client = self.make_client()
-        client._awaiting_verification = True
-        get = mock.Mock(
-            side_effect=self._get_by_url(
-                {
-                    f"{BASE}/login/verify": _resp(
-                        f"{BASE}/login/verify", VERIFY_FORM
-                    ),
-                    f"{BASE}/login": _resp(f"{BASE}/login", LOGIN_FORM),
+    def test_認証待ちの間は資格情報を送らず本人認証ページだけを取得する(self):
+        client = self.make_client(
+            FakeBrowser(
+                pages={
+                    VERIFY_URL: page(VERIFY_URL, VERIFY_FORM),
+                    LOGIN_URL: page(LOGIN_URL, LOGIN_FORM),
                 }
             )
         )
-        with mock.patch.object(client.session, "get", get), mock.patch.object(
-            client.session, "post"
-        ) as post:
-            with self.assertRaises(VerificationRequired):
-                client.login()
-
-        post.assert_not_called()
-        self.assertEqual(
-            [c.args[0] for c in get.call_args_list], [f"{BASE}/login/verify"]
-        )
-
-    def test_セッション切れならフラグを下ろして通常のログインに戻る(self):
-        client = self.make_client()
         client._awaiting_verification = True
-        get = mock.Mock(
-            side_effect=self._get_by_url(
-                {
-                    f"{BASE}/login/verify": _resp(
-                        f"{BASE}/login", LOGIN_FORM, redirected=True
-                    ),
-                    f"{BASE}/login": _resp(f"{BASE}/login", LOGIN_FORM),
-                }
-            )
-        )
-        with mock.patch.object(client.session, "get", get), mock.patch.object(
-            client.session,
-            "post",
-            return_value=_resp(f"{BASE}/", LOGGED_IN, redirected=True),
-        ) as post:
+
+        with self.assertRaises(VerificationRequired):
             client.login()
 
-        self.assertFalse(client._awaiting_verification)
-        self.assertEqual(post.call_args.args[0], f"{BASE}/login")
+        self.assertEqual(self.browser.submitted, [])
+        self.assertEqual(self.browser.get_urls, [VERIFY_URL])
 
-    def test_再起動後も認証待ちフラグでPOSTを繰り返さない(self):
-        first = self.make_client()
-        with mock.patch.object(
-            first.session,
-            "get",
-            return_value=_resp(f"{BASE}/login", LOGIN_FORM),
-        ), mock.patch.object(
-            first.session,
-            "post",
-            return_value=_resp(f"{BASE}/login/verify", VERIFY_FORM),
-        ):
-            with self.assertRaises(VerificationRequired):
-                first.login()
-
-        restarted = self.make_client()
-        get = mock.Mock(
-            return_value=_resp(f"{BASE}/login/verify", VERIFY_FORM)
+    def test_セッション切れならフラグを下ろして通常のログインに戻る(self):
+        client = self.make_client(
+            FakeBrowser(
+                pages={
+                    VERIFY_URL: page(LOGIN_URL, LOGIN_FORM),
+                    LOGIN_URL: page(LOGIN_URL, LOGIN_FORM),
+                },
+                submits=[page(f"{BASE}/", LOGGED_IN)],
+            )
         )
-        with mock.patch.object(
-            restarted.session, "get", get
-        ), mock.patch.object(restarted.session, "post") as post:
-            with self.assertRaises(VerificationRequired):
-                restarted.login()
+        client._awaiting_verification = True
 
-        post.assert_not_called()
-        get.assert_called_once()
-        self.assertEqual(get.call_args.args[0], f"{BASE}/login/verify")
+        client.login()
+
+        self.assertFalse(client._awaiting_verification)
+        self.assertEqual(self.browser.submitted, [LOGIN_FIELDS])
+
+    def test_再起動後も認証待ちフラグで資格情報を送り直さない(self):
+        first = self.make_client(
+            FakeBrowser(
+                pages={LOGIN_URL: page(LOGIN_URL, LOGIN_FORM)},
+                submits=[page(VERIFY_URL, VERIFY_FORM)],
+            )
+        )
+        with self.assertRaises(VerificationRequired):
+            first.login()
+
+        restarted = self.make_client(
+            FakeBrowser(pages={VERIFY_URL: page(VERIFY_URL, VERIFY_FORM)})
+        )
+        with self.assertRaises(VerificationRequired):
+            restarted.login()
+
+        self.assertEqual(self.browser.submitted, [])
+        self.assertEqual(self.browser.get_urls, [VERIFY_URL])
+
+
+class PhotoDownloadTest(_ClientTestCase):
+    def test_写真はブラウザのバイト列取得で返す(self):
+        client = self.make_client(
+            FakeBrowser(photos={f"{BASE}/p/1": b"\xff\xd8jpeg"})
+        )
+
+        self.assertEqual(client.download_photo("/p/1"), b"\xff\xd8jpeg")
+
+    def test_写真取得の失敗はFetchErrorのまま伝える(self):
+        client = self.make_client(
+            FakeBrowser(photos={f"{BASE}/p/1": FetchError("HTTP 404 at /p/1")})
+        )
+
+        with self.assertRaises(FetchError):
+            client.download_photo("/p/1")
 
 
 if __name__ == "__main__":
