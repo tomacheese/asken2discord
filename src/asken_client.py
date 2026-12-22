@@ -179,6 +179,17 @@ def _ensure_not_login_page(response: Page, date: str) -> None:
         )
 
 
+def _describe_page(response: Page) -> str:
+    """原因調査用のページ概要。本文は出さず、パス・タイトル・長さ・ログアウト表記の有無だけを返す。"""
+    m = re.search(r"<title[^>]*>(.*?)</title>", response.text, re.S | re.I)
+    title = " ".join(m.group(1).split())[:80] if m else ""
+    return (
+        f"path={urlparse(response.url).path} title={title!r} "
+        f"length={len(response.text)} "
+        f"logout_link={_has_logout_link(response)}"
+    )
+
+
 def _has_logout_link(response: Page) -> bool:
     return "ログアウト" in response.text or "logout" in response.text.lower()
 
@@ -352,6 +363,8 @@ class AskenClient:
         if redirected_away_from_login and _has_logout_link(r):
             return
         if not CSRF_RE.search(r.text):
+            # logger.exception の breadcrumb として GlitchTip にも残る
+            logger.warning("Unexpected login page: %s", _describe_page(r))
             raise LoginError("CSRF token not found on login page")
 
         logger.info("Submitting login form")

@@ -232,6 +232,21 @@ class LoginTest(_ClientTestCase):
         )
         self.assertEqual(self.browser.submitted, [])
 
+    def test_CSRFトークンが無いページの概要を本文を出さずに記録する(self):
+        body = "<title>\n お知らせ </title><p>secret-body</p>"
+        client = self.make_client(
+            FakeBrowser(pages={LOGIN_URL: page(LOGIN_URL, body)})
+        )
+
+        with self.assertLogs("asken_client", level="WARNING") as logs:
+            with self.assertRaises(LoginError):
+                client.login()
+
+        output = "\n".join(logs.output)
+        self.assertIn("path=/login title='お知らせ'", output)
+        self.assertIn("logout_link=False", output)
+        self.assertNotIn("secret-body", output)
+
     def test_ブラウザの失敗はFetchErrorのまま伝える(self):
         client = self.make_client(
             FakeBrowser(pages={LOGIN_URL: FetchError("HTTP 403 at /login")})
