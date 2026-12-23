@@ -171,8 +171,13 @@ class PlaywrightBrowser:
             self._nav_status is not None and not self._nav_committed
         ):
             if time.monotonic() >= deadline:
+                reason = (
+                    "Challenge did not clear"
+                    if _is_transient(self._nav_status)
+                    else "Navigation did not commit"
+                )
                 raise FetchError(
-                    f"Challenge did not clear within "
+                    f"{reason} within "
                     f"{self._timeout_seconds} seconds at {url_path}"
                 )
             # time.sleep ではイベントが処理されず、チャレンジ通過後の応答を受け取れない。
@@ -182,7 +187,7 @@ class PlaywrightBrowser:
             raise FetchError(f"HTTP {self._nav_status} at {url_path}")
 
     def _snapshot(self) -> Page:
-        """最終ページの本文を返す。応答の受信直後は遷移の確定待ちのため、数回やり直す。"""
+        """最終ページの本文を返す。別の遷移が始まって本文を取れない場合は、やり直す。"""
         deadline = time.monotonic() + self._timeout_seconds
         while True:
             try:
