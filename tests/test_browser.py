@@ -30,6 +30,8 @@ class _Page:
         self.url = "about:blank"
         self.statuses = list(statuses)
         self.handler = None
+        self.commit_handler = None
+        self.auto_commit = True
         self.goto_error = None
         self.on_wait = None
         self.content_errors = []
@@ -38,15 +40,24 @@ class _Page:
         pass
 
     def on(self, event, handler):
-        self.handler = handler
+        if event == "response":
+            self.handler = handler
+        else:
+            self.commit_handler = handler
+
+    def respond(self, status):
+        """応答を届け、`auto_commit` なら続けて遷移を確定させる。"""
+        self.handler(_Response(self, status))
+        if self.auto_commit:
+            self.commit_handler(self.main_frame)
 
     def goto(self, url, wait_until):
         if self.goto_error:
             raise self.goto_error
         self.url = url
-        response = _Response(self, self.statuses.pop(0))
-        self.handler(response)
-        return response
+        status = self.statuses.pop(0)
+        self.respond(status)
+        return _Response(self, status)
 
     def wait_for_load_state(self, state):
         pass
@@ -160,7 +171,7 @@ class GetTest(unittest.TestCase):
         def start_and_arm_challenge():
             original_start()
             page = launcher.pages[0]
-            page.on_wait = lambda: page.handler(_Response(page, 200))
+            page.on_wait = lambda: page.respond(200)
 
         browser._ensure_started = start_and_arm_challenge
 
@@ -177,7 +188,7 @@ class GetTest(unittest.TestCase):
         def start_and_arm():
             original_start()
             page = launcher.pages[0]
-            page.on_wait = lambda: page.handler(_Response(page, later.pop(0)))
+            page.on_wait = lambda: page.respond(later.pop(0))
 
         browser._ensure_started = start_and_arm
 
@@ -185,6 +196,29 @@ class GetTest(unittest.TestCase):
 
         self.assertEqual(later, [])
         self.assertEqual(page.url, LOGIN_URL)
+
+    def test_応答を受け取っても遷移が確定するまで読み取らない(self):
+        launcher = _Launcher()
+        browser = _make(launcher)
+        original_start = browser._ensure_started
+
+        def start_and_arm():
+            original_start()
+            page = launcher.pages[0]
+            page.auto_commit = False
+
+            def commit():
+                page.url = "https://www.asken.jp/"
+                page.commit_handler(page.main_frame)
+
+            page.on_wait = commit
+
+        browser._ensure_started = start_and_arm
+
+        page = browser.get(LOGIN_URL)
+
+        self.assertEqual(page.url, "https://www.asken.jp/")
+        self.assertEqual(page.text, "<html>https://www.asken.jp/</html>")
 
     def test_遷移の確定待ちで本文を取れなければやり直す(self):
         launcher = _Launcher()
