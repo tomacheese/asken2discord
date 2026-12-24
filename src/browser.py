@@ -106,6 +106,7 @@ class PlaywrightBrowser:
         self._context = None
         self._page = None
         self._nav_status: int | None = None
+        self._nav_committed = False
 
     def _ensure_started(self) -> None:
         if self._page is not None:
@@ -123,6 +124,7 @@ class PlaywrightBrowser:
         self._page = self._context.new_page()
         self._page.set_default_timeout(self._timeout_seconds * 1000)
         self._page.on("response", self._record_navigation_status)
+        self._page.on("framenavigated", self._record_navigation_commit)
 
     def _record_navigation_status(self, response) -> None:
         if (
@@ -130,6 +132,11 @@ class PlaywrightBrowser:
             and response.frame == self._page.main_frame
         ):
             self._nav_status = response.status
+            self._nav_committed = False
+
+    def _record_navigation_commit(self, frame) -> None:
+        if frame == self._page.main_frame:
+            self._nav_committed = True
 
     def _release_resources(self) -> None:
         """ブラウザを閉じる。壊れた可能性があるときも使い、次の呼び出しで再起動させる。"""
@@ -152,14 +159,25 @@ class PlaywrightBrowser:
         self._page = None
 
     def _wait_for_settled_page(self, url_path: str) -> None:
-        """チャレンジ (HTTP 202) を通過し、最終ページの読み込みが終わるまで待つ。"""
+        """チャレンジ (HTTP 202) を通過し、最終ページの読み込みが終わるまで待つ。
+
+        応答を受け取った時点では遷移が未確定で、`page.url` と本文はまだ前のページを指す。
+        そのため、遷移の確定 (`framenavigated`) まで待ってから読み込みを待つ。
+        """
         deadline = time.monotonic() + self._timeout_seconds
         if self._nav_status == CHALLENGE_STATUS:
             logger.info("Waiting for challenge to clear on %s", url_path)
-        while _is_transient(self._nav_status):
+        while _is_transient(self._nav_status) or (
+            self._nav_status is not None and not self._nav_committed
+        ):
             if time.monotonic() >= deadline:
+                reason = (
+                    "Challenge did not clear"
+                    if _is_transient(self._nav_status)
+                    else "Navigation did not commit"
+                )
                 raise FetchError(
-                    f"Challenge did not clear within "
+                    f"{reason} within "
                     f"{self._timeout_seconds} seconds at {url_path}"
                 )
             # time.sleep ではイベントが処理されず、チャレンジ通過後の応答を受け取れない。
@@ -169,7 +187,7 @@ class PlaywrightBrowser:
             raise FetchError(f"HTTP {self._nav_status} at {url_path}")
 
     def _snapshot(self) -> Page:
-        """最終ページの本文を返す。応答の受信直後は遷移の確定待ちのため、数回やり直す。"""
+        """最終ページの本文を返す。別の遷移が始まって本文を取れない場合は、やり直す。"""
         deadline = time.monotonic() + self._timeout_seconds
         while True:
             try:
